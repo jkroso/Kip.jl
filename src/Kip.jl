@@ -107,7 +107,8 @@ isrepo(dir) = isdir(joinpath(dir, ".git"))
 
 gitrepos(dir) = begin
   isrepo(dir) && return [dir]
-  children = filter(isdir, map(n->joinpath(dir,n), readdir(dir)))
+  # A link is a package that you're writing, from `link()`. Its own folder has your changes, so `update` leaves it alone
+  children = filter(p -> isdir(p) && !islink(p), map(n->joinpath(dir,n), readdir(dir)))
   reduce(append!, map(gitrepos, children), init=[])
 end
 

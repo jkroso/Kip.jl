@@ -70,3 +70,14 @@ end
     Core.eval(Kip, :(refs = $refs; repos = $repos))
   end
 end
+
+@testset "update leaves a linked package alone" begin
+  dir = mktempdir()
+  repos = joinpath(dir, "repos")
+  repository(joinpath(repos, "kip-test", "Cloned.jl"))
+  # A package that you're writing, which `link` links to your own folder of it
+  mine = joinpath(dir, "work", "Mine.jl")
+  repository(mine)
+  symlink(mine, joinpath(repos, "kip-test", "Mine.jl"))
+  @test Kip.gitrepos(repos) == [joinpath(repos, "kip-test", "Cloned.jl")]
+end
