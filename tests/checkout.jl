@@ -81,3 +81,36 @@ end
   symlink(mine, joinpath(repos, "kip-test", "Mine.jl"))
   @test Kip.gitrepos(repos) == [joinpath(repos, "kip-test", "Cloned.jl")]
 end
+
+@testset "fallback_repos" begin
+  refs, repos, fallbacks = Kip.refs, Kip.repos, copy(Kip.fallback_repos)
+  dir = mktempdir()
+  primary = joinpath(dir, "extensions")
+  bundled = joinpath(dir, "source")
+  mkpath(joinpath(bundled, "kip-test", "Bundled.jl"))
+  write(joinpath(bundled, "kip-test", "Bundled.jl", "main.jl"), "const v = :bundled\n")
+  mkpath(joinpath(bundled, "kip-test", "Both.jl"))
+  write(joinpath(bundled, "kip-test", "Both.jl", "main.jl"), "const v = :bundled\n")
+  mkpath(joinpath(primary, "kip-test", "Both.jl"))
+  write(joinpath(primary, "kip-test", "Both.jl", "main.jl"), "const v = :primary\n")
+  try
+    empty!(Kip.checkouts)
+    Core.eval(Kip, :(refs = $(joinpath(dir, "refs")); repos = $primary; fallback_repos = [$bundled]))
+    @test Kip.hasrepo("kip-test", "Bundled.jl")
+    @test Kip.hasrepo("kip-test", "Both.jl")
+    @test !Kip.hasrepo("kip-test", "Missing.jl")
+    @test Kip.findrepo("kip-test", "Bundled.jl") == joinpath(bundled, "kip-test", "Bundled.jl")
+    @test Kip.findrepo("kip-test", "Both.jl") == joinpath(primary, "kip-test", "Both.jl")
+    @test Kip.dir("github.com/kip-test/Bundled.jl") == realpath(joinpath(bundled, "kip-test", "Bundled.jl"))
+    @test Kip.dir("github.com/kip-test/Both.jl") == realpath(joinpath(primary, "kip-test", "Both.jl"))
+    @test Kip.getrepo("kip-test", "Bundled.jl") isa Kip.FrozenRepo
+    @test Kip.require("github.com/kip-test/Bundled.jl").v == :bundled
+    @test Kip.require("github.com/kip-test/Both.jl").v == :primary
+    # Bundled repo was not copied or cloned into primary repos
+    @test !ispath(joinpath(primary, "kip-test", "Bundled.jl"))
+  finally
+    empty!(Kip.checkouts)
+    Core.eval(Kip, :(refs = $refs; repos = $repos; fallback_repos = $fallbacks))
+    rm(dir, recursive=true, force=true)
+  end
+end

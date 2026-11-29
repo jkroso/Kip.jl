@@ -31,6 +31,7 @@ include("./deps.jl")
 global initial_pwd::String
 global home::String
 global repos::String
+global fallback_repos::Vector{String}
 global refs::String
 global cache::String
 global stdlib::Set{String}
@@ -59,6 +60,7 @@ __init__() = begin
   global initial_pwd = pwd()
   global home = get(ENV, "KIP_DIR", joinpath(homedir(), ".kip"))
   global repos = joinpath(home, "repos")
+  global fallback_repos = String[]
   global refs = joinpath(home, "refs")
   global cache = joinpath(home, "cache")
   global stdlib = isdir(Sys.STDLIB) ? Set(readdir(Sys.STDLIB)) : Set{String}()
@@ -147,7 +149,7 @@ Convert a `spec`, as in `@use [spec]`, to its local storage location
 """
 dir(spec::String) = begin
   user,reponame = match(gh_shorthand, spec).captures
-  joinpath(repos, user, reponame)|>realpath
+  something(findrepo(user, reponame), joinpath(repos, user, reponame))|>realpath
 end
 
 "Run Julia's conventional install hook"
@@ -254,12 +256,12 @@ end
 # a new value, and then those folders aren't the ones to use. With the place in
 # the key, a package under a new `repos` is looked for again. `__init__` also
 # forgets every folder when a program starts.
-const checkouts = Dict{Tuple{String,Union{Nothing,String}},String}()
+const checkouts = Dict{Tuple{String,String,Union{Nothing,String}},String}()
 
 "The folder to load `username/reponame` at `tag` from. `checkout_repo` picks it the first time, and it stays the same after that."
 checkout(repo, username, reponame, tag) =
   get!(() -> apart(checkout_repo, repo, username, reponame, tag)::String, checkouts,
-       (joinpath(repos, username, reponame), isnothing(tag) ? nothing : String(tag)))
+       (joinpath(repos, username, reponame), LibGit2.path(repo), isnothing(tag) ? nothing : String(tag)))
 
 function snapshot(repo, dest)
   mkpath(dest)
@@ -395,16 +397,30 @@ function update_pkg(repo, tag)
   end
 end
 
+"Where `user/repo` lives on this Mac: in `repos` first, then in `fallback_repos`, or `nothing` if absent."
+function findrepo(user, repo)
+  p = joinpath(repos, user, repo)
+  isdir(p) && return p
+  for dir in fallback_repos
+    p = joinpath(dir, user, repo)
+    isdir(p) && return p
+  end
+  nothing
+end
+
+"True when `user/repo` is already present in `repos` or `fallback_repos`."
+hasrepo(user, repo) = findrepo(user, repo) !== nothing
+
 function getrepo(user, repo)
-  localpath = joinpath(repos, user, repo)
-  if isdir(localpath)
+  localpath = findrepo(user, repo)
+  if localpath !== nothing
     try
       LibGit2.GitRepo(localpath)
     catch
       FrozenRepo(localpath)
     end
   else
-    apart(LibGit2.clone, "https://github.com/$user/$repo.git", localpath)::LibGit2.GitRepo
+    apart(LibGit2.clone, "https://github.com/$user/$repo.git", joinpath(repos, user, repo))::LibGit2.GitRepo
   end
 end
 
