@@ -1427,7 +1427,7 @@ function load_module(path)
   # cache load here would fork module identity with the rest of the graph.
   # Skip straight to include-fallback so everything shares types.
   frozen = haskey(ENV, "KIP_FROZEN")
-  skip_cache = (!Base.generating_output() && has_fallback_dep(path)) || frozen
+  skip_cache = frozen || (!Base.generating_output() && has_fallback_dep(path))
   mod = if skip_cache
     nothing
   else
