@@ -67,6 +67,10 @@ __init__() = begin
   global stdlib_uuids = Dict{String,String}()
   # A program that was built ahead of time starts with the folders its packages had during the build
   empty!(checkouts)
+  @lock _cache_locks_guard begin
+    empty!(_cache_locks)
+    empty!(_held_pidfiles)
+  end
   if isdir(Sys.STDLIB)
     for d in readdir(Sys.STDLIB)
       proj = joinpath(Sys.STDLIB, d, "Project.toml")
@@ -264,12 +268,27 @@ checkout(repo, username, reponame, tag) =
        (joinpath(repos, username, reponame), LibGit2.path(repo), isnothing(tag) ? nothing : String(tag)))
 
 function snapshot(repo, dest)
-  mkpath(dest)
-  src = LibGit2.path(repo)
-  for name in readdir(src)
-    name != ".git" && cp(joinpath(src, name), joinpath(dest, name))
+  isdir(dest) && return dest
+  parent = dirname(dest)
+  mkpath(parent)
+  tmp = joinpath(parent, ".tmp.$(basename(dest)).$(getpid()).$(rand(UInt32))")
+  try
+    mkpath(tmp)
+    src = LibGit2.path(repo)
+    for name in readdir(src)
+      name != ".git" && cp(joinpath(src, name), joinpath(tmp, name))
+    end
+    build(tmp)
+    try
+      mv(tmp, dest)
+    catch
+      # Another process finished the same commit snapshot concurrently; keep theirs
+      isdir(dest) || rethrow()
+    end
+  finally
+    ispath(tmp) && rm(tmp, recursive=true, force=true)
   end
-  build(dest)
+  dest
 end
 
 """
@@ -505,6 +524,103 @@ end
 content_hash(path::String) = source_hash(read(path))
 source_hash(source) = bytes2hex(SHA.sha256(source))
 
+"""
+Cache key for the file at `path`: SHA-256 of its normalized path, its own
+source bytes, and the cache keys of its direct `@use` file dependencies.
+
+Two worktrees with identical unchanged files get distinct keys (so they never
+overwrite each other's wrappers or thrash each other's `.ji` files), while
+shared GitHub snapshots under `~/.kip/refs/...` share the same `realpath` and
+keep a single compiled cache across projects.
+"""
+function cache_key(path::String, source::Union{String,Nothing}=nothing;
+                   visited::Set{String}=Set{String}(),
+                   memo::Dict{String,String}=Dict{String,String}())
+  rpath = ispath(path) ? realpath(path) : path
+  if source === nothing && haskey(memo, rpath)
+    return memo[rpath]
+  end
+  src = source === nothing ? read(rpath, String) : source
+  ctx = SHA.SHA256_CTX()
+  SHA.update!(ctx, codeunits(rpath)); SHA.update!(ctx, UInt8[0])
+  SHA.update!(ctx, codeunits(src)); SHA.update!(ctx, UInt8[0])
+  if !(rpath in visited)
+    push!(visited, rpath)
+    try
+      for (dep_path, _) in find_use_deps(src, dirname(rpath))
+        dep_key = cache_key(dep_path; visited, memo)
+        SHA.update!(ctx, codeunits(dep_key)); SHA.update!(ctx, UInt8[0])
+      end
+    finally
+      delete!(visited, rpath)
+    end
+  end
+  key = bytes2hex(SHA.digest!(ctx))
+  source === nothing && (memo[rpath] = key)
+  key
+end
+
+"Compute the cache key, wrapper module name, and `PkgId` for `path`."
+function cache_identity(path::String, name::String=pkgname(path);
+                        source::Union{String,Nothing}=nothing,
+                        memo::Dict{String,String}=Dict{String,String}())
+  hash = cache_key(path, source; memo)
+  cache_name = valid_identifier(replace(name, r"[^\w]" => "_") * "_" * hash[1:3])
+  pkg_id = Base.PkgId(deterministic_uuid(hash), cache_name)
+  (; hash, cache_name, pkg_id)
+end
+
+"""
+Write `content` to `dest` atomically (temp file + `mv`), skipping the write
+when `dest` already holds the exact same bytes. Avoids truncating wrapper files
+while another process is reading them and avoids unnecessary mtime bumps.
+"""
+function atomic_write_if_changed(dest::String, content::String)
+  if isfile(dest)
+    try
+      read(dest, String) == content && return
+    catch
+    end
+  end
+  dir = dirname(dest)
+  mkpath(dir)
+  tmp = joinpath(dir, ".tmp.$(basename(dest)).$(getpid()).$(rand(UInt32))")
+  try
+    write(tmp, content)
+    mv(tmp, dest; force=true)
+  catch
+    rm(tmp, force=true)
+    rethrow()
+  end
+end
+
+const _cache_locks_guard = ReentrantLock()
+const _cache_locks = Dict{String,ReentrantLock}()
+const _held_pidfiles = Set{String}()
+
+"""
+Run `f()` while holding a cross-process pidfile lock (and an in-process
+`ReentrantLock`) for `pkg_id`'s compile cache directory. Re-entrant within the
+same task so nested calls never self-deadlock.
+"""
+function with_cache_lock(f, pkg_id::Base.PkgId)
+  cache_dir = Base.compilecache_dir(pkg_id)
+  mkpath(cache_dir)
+  pidfile = joinpath(cache_dir, ".kip.pidfile")
+  rl = @lock _cache_locks_guard get!(ReentrantLock, _cache_locks, pidfile)
+  @lock rl begin
+    if pidfile in _held_pidfiles || !isdefined(Base, :mkpidlock_hook)
+      return f()
+    end
+    push!(_held_pidfiles, pidfile)
+    try
+      Base.invokelatest(Base.mkpidlock_hook, f, pidfile; stale_age=30)
+    finally
+      delete!(_held_pidfiles, pidfile)
+    end
+  end
+end
+
 "Ensure a string is a valid Julia identifier (starts with a letter)"
 valid_identifier(s::String) = occursin(r"^[A-Za-z]", s) ? s : "M_" * s
 
@@ -677,78 +793,75 @@ function compile(path::String)
   all_packages, file_deps, pkg3_repos = collect_all_deps(path)
 
   # Compile all deps in post-order, skipping the main file itself
+  memo = Dict{String,String}()
   for (dep_path, dep_name) in file_deps
     dep_path == path && continue
-    compile_single(dep_path, dep_name; output_dir)
+    compile_single(dep_path, dep_name; output_dir, memo)
   end
   path
 end
 
 "Compile a single file to a .ji cache. Returns .ji path on success, .jl path on failure."
-function compile_single(path::String, name::String; output_dir::Union{String,Nothing}=nothing)
+function compile_single(path::String, name::String; output_dir::Union{String,Nothing}=nothing, memo::Dict{String,String}=Dict{String,String}())
   source = read(path, String)
-  hash = source_hash(source)
-  cache_name = valid_identifier(replace(name, r"[^\w]" => "_") * "_" * hash[1:3])
-  pkg_id = Base.PkgId(deterministic_uuid(hash), cache_name)
+  (; hash, cache_name, pkg_id) = cache_identity(path, name; source, memo)
 
   # Place the synthetic package in output_dir if provided, otherwise global cache
-  file_dep_info = collect_file_dep_info(source, dirname(path))
-  pkg_dir, pkg_id = create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info, output_dir)
+  file_dep_info = collect_file_dep_info(source, dirname(path); memo)
+  pkg_dir, pkg_id = create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info, output_dir, memo)
 
-  # Already compiled? Return existing .ji
-  cache_dir = Base.compilecache_dir(pkg_id)
-  if isdir(cache_dir)
-    for f in readdir(cache_dir)
-      endswith(f, ".ji") || continue
-      return joinpath(cache_dir, f)
-    end
-  end
   if pkg_dir ∉ LOAD_PATH
     pushfirst!(LOAD_PATH, pkg_dir)
   end
 
-  # Compile
-  src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
-  old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
-  old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
-  ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-  ENV["GIT_TERMINAL_PROMPT"] = "0"
-  stderr_buf = IOBuffer()
-  try
-    ji_path, _ = Base.compilecache(pkg_id, src_path, stderr_buf)
-    stderr_output = String(take!(stderr_buf))
-    isempty(stderr_output) || print(stderr, stderr_output)
-    return ji_path
-  catch e
-    stderr_output = String(take!(stderr_buf))
-    isempty(stderr_output) || print(stderr, stderr_output)
-    @warn "Compilation failed for $path" exception=e
-    return path
-  finally
-    if isnothing(old_auto)
-      delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
-    else
-      ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
-    end
-    if isnothing(old_git_prompt)
-      delete!(ENV, "GIT_TERMINAL_PROMPT")
-    else
-      ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+  # Already compiled? Return existing compatible .ji
+  existing = first_compatible_ji(pkg_id)
+  existing !== nothing && return existing
+
+  # Serialize compilation per pkg_id across processes
+  with_cache_lock(pkg_id) do
+    existing = first_compatible_ji(pkg_id)
+    existing !== nothing && return existing
+
+    src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
+    old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
+    old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
+    ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
+    ENV["GIT_TERMINAL_PROMPT"] = "0"
+    stderr_buf = IOBuffer()
+    try
+      ji_path, _ = Base.compilecache(pkg_id, src_path, stderr_buf)
+      stderr_output = String(take!(stderr_buf))
+      isempty(stderr_output) || print(stderr, stderr_output)
+      return ji_path
+    catch e
+      stderr_output = String(take!(stderr_buf))
+      isempty(stderr_output) || print(stderr, stderr_output)
+      @warn "Compilation failed for $path" exception=e
+      return path
+    finally
+      if isnothing(old_auto)
+        delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
+      else
+        ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
+      end
+      if isnothing(old_git_prompt)
+        delete!(ENV, "GIT_TERMINAL_PROMPT")
+      else
+        ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+      end
     end
   end
 end
 
 
 
-"Compute (dep_path, cache_name) pairs for all file-based @use deps of a source file"
-function collect_file_dep_info(source::String, base::String)
-  file_dep_info = Tuple{String,String}[]
+"Compute (dep_path, cache_name, dep_hash) tuples for all file-based @use deps of a source file"
+function collect_file_dep_info(source::String, base::String; memo::Dict{String,String}=Dict{String,String}())
+  file_dep_info = Tuple{String,String,String}[]
   for (fdp, _) in find_use_deps(source, base)
-    fds = read(fdp, String)
-    fdh = source_hash(fds)
-    fdn = pkgname(fdp)
-    fdcn = valid_identifier(replace(fdn, r"[^\w]" => "_") * "_" * fdh[1:3])
-    push!(file_dep_info, (fdp, fdcn))
+    (; hash, cache_name) = cache_identity(fdp, pkgname(fdp); memo)
+    push!(file_dep_info, (fdp, cache_name, hash))
   end
   file_dep_info
 end
@@ -856,19 +969,25 @@ function cache_sources_missing(ji_path::String)
   end
 end
 
-"""Return `true` when `pkg_id`'s cache dir contains at least one `.ji` file."""
-function has_valid_ji(pkg_id::Base.PkgId)
+"Return the first `.ji` in `pkg_id`'s cache dir whose sources exist and whose deps match loaded builds, or `nothing`."
+function first_compatible_ji(pkg_id::Base.PkgId)
   cache_dir = Base.compilecache_dir(pkg_id)
-  isdir(cache_dir) || return false
-  any(endswith(".ji"), readdir(cache_dir))
+  isdir(cache_dir) || return nothing
+  for ji_path in cache_files(pkg_id, cache_dir)
+    cache_sources_missing(ji_path) && continue
+    apart(needs_other_build, ji_path)::Bool && continue
+    return ji_path
+  end
+  nothing
 end
+
+"""Return `true` when `pkg_id`'s cache dir contains at least one compatible `.ji` file."""
+has_valid_ji(pkg_id::Base.PkgId) = first_compatible_ji(pkg_id) !== nothing
 
 """
 Delete any `.ji` (and its `.so`/`.dylib`/`.dSYM` siblings) under
 `pkg_id`'s cache dir whose recorded source paths are no longer present.
-Keeps the subprocess from trying to `_tryrequire_from_serialized` a
-cache whose sources have vanished, which would otherwise abort the
-parent's precompile with an uncatchable error.
+Must be called while holding `with_cache_lock(pkg_id)`.
 """
 function invalidate_stale_cache!(pkg_id::Base.PkgId)
   cache_dir = Base.compilecache_dir(pkg_id)
@@ -893,7 +1012,7 @@ Pre-compile all @use path deps (recursively) so their cache dirs are on LOAD_PAT
 and their .ji files exist before we compile the parent module.
 Returns list of cache dirs added to LOAD_PATH.
 """
-function precompile_deps!(path::String; visited::Set{String}=Set{String}())
+function precompile_deps!(path::String; visited::Set{String}=Set{String}(), memo::Dict{String,String}=Dict{String,String}())
   path in visited && return String[]
   push!(visited, path)
   dirs = String[]
@@ -901,39 +1020,23 @@ function precompile_deps!(path::String; visited::Set{String}=Set{String}())
   base = dirname(path)
   for (dep_path, _dep_name) in find_use_deps(source, base)
     # Recursively pre-compile this dep's deps first
-    append!(dirs, precompile_deps!(dep_path; visited))
+    append!(dirs, precompile_deps!(dep_path; visited, memo))
     # Use pkgname(dep_path) for a consistent cache name regardless of how
     # the file was referenced (git hash, relative path, etc.)
     dep_source = read(dep_path, String)
-    hash = source_hash(dep_source)
-    canonical_name = pkgname(dep_path)
-    cache_name = valid_identifier(replace(canonical_name, r"[^\w]" => "_") * "_" * hash[1:3])
+    (; hash, cache_name, pkg_id) = cache_identity(dep_path, pkgname(dep_path); source=dep_source, memo)
     pkg_dir = joinpath(cache, hash)
-    pkg_id = Base.PkgId(deterministic_uuid(hash), cache_name)
-    # Always create/update the cache package so the wrapper reflects current
-    # dep hashes. This ensures stale .ji files are detected by Julia's
-    # compilation system when transitive deps have changed.
-    dep_file_dep_info = collect_file_dep_info(dep_source, dirname(dep_path))
-    create_cache_package(dep_path, hash, cache_name, dep_source; file_deps=dep_file_dep_info)
+    dep_file_dep_info = collect_file_dep_info(dep_source, dirname(dep_path); memo)
+    create_cache_package(dep_path, hash, cache_name, dep_source; file_deps=dep_file_dep_info, memo)
     if pkg_dir ∉ LOAD_PATH
       pushfirst!(LOAD_PATH, pkg_dir)
       push!(dirs, pkg_dir)
     end
-    # Sweep stale .ji files whose recorded sources have moved (common when
-    # Kip regenerated the cache wrapper under a new hash dir). Without this
-    # the parent's compilecache subprocess would try to deserialize the
-    # stale cache and die with "Cannot locate source for X".
-    if !Base.generating_output()
-      invalidate_stale_cache!(pkg_id)
-    end
-    # Ensure .ji exists so the parent's compilecache subprocess can find it,
-    # but don't load the module — _require_from_serialized will load deps
-    # as part of the parent's dependency chain, avoiding duplicate loads.
-    # Recompile when either the cache dir is missing entirely OR every .ji
-    # in it was just swept by `invalidate_stale_cache!`.
+    # Ensure a compatible .ji exists so the parent's compilecache subprocess can
+    # find it, without loading the module (which would cause duplicate loads).
     if !Base.generating_output() && !has_valid_ji(pkg_id)
       try
-        ensure_compiled!(dep_path; visited)
+        ensure_compiled!(dep_path; visited, memo)
       catch
         # Compilation failed; parent will also fail or fall back
       end
@@ -963,48 +1066,55 @@ end
 """Compile a file's cache .ji without loading the module into the process.
 Used by precompile_deps! to ensure .ji files exist for the parent's
 compilecache subprocess without causing duplicate module loads at runtime."""
-function ensure_compiled!(path::String, name::String=pkgname(path); visited::Set{String}=Set{String}())
+function ensure_compiled!(path::String, name::String=pkgname(path); visited::Set{String}=Set{String}(), memo::Dict{String,String}=Dict{String,String}())
   source = read(path, String)
-  hash = source_hash(source)
-  cache_name = valid_identifier(replace(name, r"[^\w]" => "_") * "_" * hash[1:3])
-  pkg_id = Base.PkgId(deterministic_uuid(hash), cache_name)
+  (; hash, cache_name, pkg_id) = cache_identity(path, name; source, memo)
+  nocompile_marker = joinpath(cache, hash, ".noprecompile")
+  marked(nocompile_marker) && return
 
-  # Already compiled
-  cache_dir = Base.compilecache_dir(pkg_id)
-  if isdir(cache_dir) && any(endswith(".ji"), readdir(cache_dir))
-    return
-  end
+  # Fast unlocked check: already compiled with a compatible cache
+  has_valid_ji(pkg_id) && return
 
-  # Recursively ensure deps are compiled first
-  precompile_deps!(path; visited)
+  # Recursively ensure deps are compiled first (never while holding pkg_id's lock)
+  precompile_deps!(path; visited, memo)
 
-  # Create cache package if needed
+  # Ensure cache package wrapper exists atomically
   pkg_dir = joinpath(cache, hash)
-  if !isdir(joinpath(pkg_dir, "src"))
-    file_dep_info = collect_file_dep_info(source, dirname(path))
-    create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info)
+  file_dep_info = collect_file_dep_info(source, dirname(path); memo)
+  create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info, memo)
+  if pkg_dir ∉ LOAD_PATH
+    pushfirst!(LOAD_PATH, pkg_dir)
   end
 
-  # Compile only — don't load
-  src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
-  # This reads a file for each entry of LOAD_PATH, so it only runs when debug messages are on
-  haskey(ENV, "JULIA_DEBUG") && apart(debug_deps, src_path, cache_name)
-  old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
-  old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
-  ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-  ENV["GIT_TERMINAL_PROMPT"] = "0"
-  try
-    apart(Base.compilecache, pkg_id, src_path; cacheflags=cache_flags())
-  finally
-    if isnothing(old_auto)
-      delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
-    else
-      ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
-    end
-    if isnothing(old_git_prompt)
-      delete!(ENV, "GIT_TERMINAL_PROMPT")
-    else
-      ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+  with_cache_lock(pkg_id) do
+    marked(nocompile_marker) && return
+    invalidate_stale_cache!(pkg_id)
+    has_valid_ji(pkg_id) && return
+
+    # Compile only — don't load
+    src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
+    # This reads a file for each entry of LOAD_PATH, so it only runs when debug messages are on
+    haskey(ENV, "JULIA_DEBUG") && apart(debug_deps, src_path, cache_name)
+    old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
+    old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
+    ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
+    ENV["GIT_TERMINAL_PROMPT"] = "0"
+    try
+      result = apart(Base.compilecache, pkg_id, src_path; cacheflags=cache_flags())
+      if result isa Core.PrecompilableError
+        atomic_write_if_changed(nocompile_marker, sprint(showerror, result))
+      end
+    finally
+      if isnothing(old_auto)
+        delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
+      else
+        ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
+      end
+      if isnothing(old_git_prompt)
+        delete!(ENV, "GIT_TERMINAL_PROMPT")
+      else
+        ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+      end
     end
   end
 end
@@ -1030,7 +1140,7 @@ function find_pkg_uuid(name::String)
 end
 
 "Create a synthetic package for compilecache"
-function create_cache_package(path::String, hash::String, name::String, source::String=read(path, String); file_deps::Vector{Tuple{String,String}}=Tuple{String,String}[], output_dir::Union{String,Nothing}=nothing)
+function create_cache_package(path::String, hash::String, name::String, source::String=read(path, String); file_deps::AbstractVector=Tuple{String,String,String}[], output_dir::Union{String,Nothing}=nothing, memo::Dict{String,String}=Dict{String,String}())
   pkg_dir = joinpath(something(output_dir, cache), hash)
   src_dir = joinpath(pkg_dir, "src")
   mkpath(src_dir)
@@ -1051,7 +1161,7 @@ function create_cache_package(path::String, hash::String, name::String, source::
     end
   end
 
-  write(joinpath(pkg_dir, "Project.toml"), """
+  atomic_write_if_changed(joinpath(pkg_dir, "Project.toml"), """
   name = "$name"
   uuid = "$uuid"
   $deps_toml""")
@@ -1068,9 +1178,9 @@ function create_cache_package(path::String, hash::String, name::String, source::
   end
 
   # Kip file deps
-  for (dep_path, dep_cache_name) in file_deps
-    dep_source = read(dep_path, String)
-    dep_hash = source_hash(dep_source)
+  for dep in file_deps
+    dep_path, dep_cache_name = dep[1], dep[2]
+    dep_hash = length(dep) >= 3 ? dep[3] : cache_key(dep_path; memo)
     dep_uuid = deterministic_uuid(dep_hash)
     push!(require_lines,
       "Base.require(Base.PkgId(Base.UUID(\"$dep_uuid\"), \"$dep_cache_name\"))")
@@ -1078,9 +1188,9 @@ function create_cache_package(path::String, hash::String, name::String, source::
 
   require_block = join(require_lines, "\n")
 
-  # Generate wrapper source
-  if has_kip_macros
-    write(joinpath(src_dir, "$name.jl"), """
+  # Generate wrapper source atomically (no-op if unchanged)
+  wrapper_src = if has_kip_macros
+    """
     module $name
     const Kip = Base.require(Base.PkgId(Base.UUID("$kip_uuid"), "Kip"))
     const var"@use" = getfield(Kip, Symbol("@use"))
@@ -1089,15 +1199,16 @@ function create_cache_package(path::String, hash::String, name::String, source::
     $require_block
     Base.include(@__MODULE__, $(repr(path)))
     end
-    """)
+    """
   else
-    write(joinpath(src_dir, "$name.jl"), """
+    """
     module $name
     $require_block
     Base.include(@__MODULE__, $(repr(path)))
     end
-    """)
+    """
   end
+  atomic_write_if_changed(joinpath(src_dir, "$name.jl"), wrapper_src)
 
   (pkg_dir, Base.PkgId(uuid, name))
 end
@@ -1124,12 +1235,48 @@ CPU target), so the others come from other projects or other flags.
 function cache_files(pkg_id::Base.PkgId, cache_dir::String)
   files = [joinpath(cache_dir, f) for f in readdir(cache_dir) if endswith(f, ".ji")]
   length(files) > 1 || return files
-  own = try
-    basename(Base.compilecache_path(pkg_id, Base.preferences_blob(first(files)); flags=cache_flags()))
+  own = own_cache_filename(pkg_id, first(files))
+  sort!(files, by = f -> basename(f) != own)
+end
+
+"The `.ji` filename that this Julia setup would write for `pkg_id` with the preferences in `ji_path`, or \"\"."
+function own_cache_filename(pkg_id::Base.PkgId, ji_path::String)
+  try
+    basename(Base.compilecache_path(pkg_id, Base.preferences_blob(ji_path); flags=cache_flags()))
   catch
     ""
   end
-  sort!(files, by = f -> basename(f) != own)
+end
+
+"""
+Try to load a compatible `.ji` for `pkg_id` from `cache_dir`. When `remove_on_fail`
+is true (only safe while holding `with_cache_lock(pkg_id)`), a corrupt `.ji`
+belonging to this setup is removed; other setups' `.ji` files are left intact.
+"""
+function try_load_cached(pkg_id::Base.PkgId, cache_dir::String, path::String; remove_on_fail::Bool=false)
+  isdir(cache_dir) || return nothing
+  for ji_path in cache_files(pkg_id, cache_dir)
+    cache_sources_missing(ji_path) && continue
+    # The folder holds a file for each Julia setup that compiled this module,
+    # and another setup's file can need other builds of modules this program
+    # has loaded already. _require_from_serialized would load second copies of
+    # them. Leave that file for its own setup and try the next.
+    apart(needs_other_build, ji_path)::Bool && continue
+    ocache = Base.ocachefile_from_cachefile(ji_path)
+    ocache_path = isfile(ocache) ? ocache : nothing
+    try
+      return apart(Base._require_from_serialized, pkg_id, ji_path, ocache_path, path)::Module
+    catch
+      if remove_on_fail
+        own = own_cache_filename(pkg_id, ji_path)
+        if isempty(own) || basename(ji_path) == own
+          rm(ji_path, force=true)
+          !isnothing(ocache_path) && rm(ocache_path, force=true)
+        end
+      end
+    end
+  end
+  nothing
 end
 
 """
@@ -1180,9 +1327,8 @@ end
 "Try to load a module from the compile cache"
 function load_from_cache(path::String, name::String)
   source = read(path, String)
-  hash = source_hash(source)
-  cache_name = valid_identifier(replace(name, r"[^\w]" => "_") * "_" * hash[1:3])
-  pkg_id = Base.PkgId(deterministic_uuid(hash), cache_name)
+  memo = Dict{String,String}()
+  (; hash, cache_name, pkg_id) = cache_identity(path, name; source, memo)
 
   nocompile_marker = joinpath(cache, hash, ".noprecompile")
 
@@ -1194,7 +1340,7 @@ function load_from_cache(path::String, name::String)
 
   # A previous load already determined this module opts out of precompilation
   # (e.g. a precompile opt-out, or it evals into a closed module). The marker is
-  # keyed by source hash, so editing the file invalidates it automatically. Skip
+  # keyed by cache_key, so editing the file invalidates it automatically. Skip
   # the doomed compilecache subprocess and signal include-fallback (return nothing).
   marked(nocompile_marker) && return nothing
 
@@ -1209,93 +1355,82 @@ function load_from_cache(path::String, name::String)
 
   # Ensure deps' cache dirs are on LOAD_PATH before loading from cache
   # (needed for _require_from_serialized to locate dependency modules)
-  dep_dirs = precompile_deps!(path)
+  dep_dirs = precompile_deps!(path; memo)
 
-  # Always create/update the cache package (wrapper) BEFORE checking for
-  # existing .ji files. The wrapper includes Base.require lines for current
-  # dep hashes; if deps changed, the wrapper content changes, causing Julia
-  # to detect the .ji as stale and trigger recompilation.
-  file_dep_info = collect_file_dep_info(source, dirname(path))
-  pkg_dir, pkg_id = create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info)
+  # Ensure the synthetic wrapper package exists (atomic no-op if unchanged)
+  file_dep_info = collect_file_dep_info(source, dirname(path); memo)
+  pkg_dir, pkg_id = create_cache_package(path, hash, cache_name, source; file_deps=file_dep_info, memo)
   if pkg_dir ∉ LOAD_PATH
     pushfirst!(LOAD_PATH, pkg_dir)
     push!(dep_dirs, pkg_dir)
   end
 
-  # Sweep our own stale .ji too — mirrors the transitive sweep in
-  # `precompile_deps!` for the top-level path.
-  invalidate_stale_cache!(pkg_id)
-
-  # Check for existing compiled cache
+  # Fast unlocked path for warm caches: read-only, never deletes anything on failure
   cache_dir = Base.compilecache_dir(pkg_id)
-  if isdir(cache_dir)
-    for ji_path in cache_files(pkg_id, cache_dir)
-      # The folder holds a file for each Julia setup that compiled this module,
-      # and another setup's file can need other builds of modules this program
-      # has loaded already. _require_from_serialized would load second copies of
-      # them. Leave that file for its own setup and try the next.
-      apart(needs_other_build, ji_path)::Bool && continue
-      ocache = Base.ocachefile_from_cachefile(ji_path)
-      ocache_path = isfile(ocache) ? ocache : nothing
-      try
-        mod = apart(Base._require_from_serialized, pkg_id, ji_path, ocache_path, path)::Module
-        return mod
-      catch
-        # Stale cache, recompile
-        rm(ji_path, force=true)
-        !isnothing(ocache_path) && rm(ocache_path, force=true)
+  mod = try_load_cached(pkg_id, cache_dir, path; remove_on_fail=false)
+  mod !== nothing && return mod
+
+  # Slow path: serialize cache cleanup, compilation, and initial load across processes
+  with_cache_lock(pkg_id) do
+    if haskey(Base.loaded_modules, pkg_id)
+      return Base.loaded_modules[pkg_id]
+    end
+    marked(nocompile_marker) && return nothing
+
+    invalidate_stale_cache!(pkg_id)
+
+    # Another process may have just finished compiling while we waited for the lock
+    mod = try_load_cached(pkg_id, cache_dir, path; remove_on_fail=true)
+    mod !== nothing && return mod
+
+    src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
+    # Suppress Pkg auto-precompilation noise and git credential prompts in the compilecache subprocess
+    old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
+    old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
+    ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
+    ENV["GIT_TERMINAL_PROMPT"] = "0"
+    stderr_buf = IOBuffer()
+    try
+      result = apart(Base.compilecache, pkg_id, src_path, stderr_buf; cacheflags=cache_flags())
+      # Print any non-error stderr output (warnings, etc.)
+      stderr_output = String(take!(stderr_buf))
+      isempty(stderr_output) || print(stderr, stderr_output)
+      # compilecache *returns* a PrecompilableError (rather than throwing) when the
+      # precompile subprocess exits 125 — the module opted out of precompilation
+      # or pulls in a non-precompilable dep. Record it so later loads skip straight to
+      # include-fallback, and signal that fallback now (return nothing) instead of
+      # destructuring the error into (ji_path, ocache_path).
+      if result isa Core.PrecompilableError
+        atomic_write_if_changed(nocompile_marker, sprint(showerror, result))
+        return nothing
       end
-    end
-  end
-  src_path = joinpath(pkg_dir, "src", "$cache_name.jl")
-  # Suppress Pkg auto-precompilation noise and git credential prompts in the compilecache subprocess
-  old_auto = get(ENV, "JULIA_PKG_PRECOMPILE_AUTO", nothing)
-  old_git_prompt = get(ENV, "GIT_TERMINAL_PROMPT", nothing)
-  ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-  ENV["GIT_TERMINAL_PROMPT"] = "0"
-  stderr_buf = IOBuffer()
-  try
-    result = apart(Base.compilecache, pkg_id, src_path, stderr_buf; cacheflags=cache_flags())
-    # Print any non-error stderr output (warnings, etc.)
-    stderr_output = String(take!(stderr_buf))
-    isempty(stderr_output) || print(stderr, stderr_output)
-    # compilecache *returns* a PrecompilableError (rather than throwing) when the
-    # precompile subprocess exits 125 — the module opted out of precompilation
-    # or pulls in a non-precompilable dep. Record it so later loads skip straight to
-    # include-fallback, and signal that fallback now (return nothing) instead of
-    # destructuring the error into (ji_path, ocache_path).
-    if result isa Core.PrecompilableError
-      mkpath(dirname(nocompile_marker))
-      write(nocompile_marker, sprint(showerror, result))
-      return nothing
-    end
-    ji_path, ocache_path = result
-    return apart(Base._require_from_serialized, pkg_id, ji_path, ocache_path, src_path)::Module
-  catch e
-    # Only mark as non-precompilable for errors that indicate the module
-    # is fundamentally incompatible (e.g. eval into closed module, method overwrites)
-    stderr_output = String(take!(stderr_buf))
-    isempty(stderr_output) || print(stderr, stderr_output)
-    err_str = apart(error_text, e, stderr_output)::String
-    # Structural opt-outs that make the module fundamentally non-precompilable.
-    # "breaks incremental compilation" is Julia 1.12's wording for evaluating into
-    # / creating globals in a closed module; the older phrasings are kept for
-    # compatibility. Recording the marker lets later loads skip the doomed compile.
-    if lasting(err_str)
-      mkpath(dirname(nocompile_marker))
-      write(nocompile_marker, err_str)
-    end
-    rethrow()
-  finally
-    if isnothing(old_auto)
-      delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
-    else
-      ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
-    end
-    if isnothing(old_git_prompt)
-      delete!(ENV, "GIT_TERMINAL_PROMPT")
-    else
-      ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+      ji_path, ocache_path = result
+      return apart(Base._require_from_serialized, pkg_id, ji_path, ocache_path, src_path)::Module
+    catch e
+      # Only mark as non-precompilable for errors that indicate the module
+      # is fundamentally incompatible (e.g. eval into closed module, method overwrites)
+      stderr_output = String(take!(stderr_buf))
+      isempty(stderr_output) || print(stderr, stderr_output)
+      err_str = apart(error_text, e, stderr_output)::String
+      # Structural opt-outs that make the module fundamentally non-precompilable.
+      # "breaks incremental compilation" is Julia 1.12's wording for evaluating into
+      # / creating globals in a closed module; the older phrasings are kept for
+      # compatibility. Recording the marker lets later loads skip the doomed compile.
+      if lasting(err_str)
+        atomic_write_if_changed(nocompile_marker, err_str)
+      end
+      rethrow()
+    finally
+      if isnothing(old_auto)
+        delete!(ENV, "JULIA_PKG_PRECOMPILE_AUTO")
+      else
+        ENV["JULIA_PKG_PRECOMPILE_AUTO"] = old_auto
+      end
+      if isnothing(old_git_prompt)
+        delete!(ENV, "GIT_TERMINAL_PROMPT")
+      else
+        ENV["GIT_TERMINAL_PROMPT"] = old_git_prompt
+      end
     end
   end
 end

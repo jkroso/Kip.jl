@@ -35,7 +35,7 @@ const fixtures = joinpath(@__DIR__, "fixtures")
     Kip.compile(entry)
     pwd_hash = bytes2hex(Kip.SHA.sha256(Vector{UInt8}(Kip.initial_pwd)))[1:16]
     output_dir = joinpath(Kip.cache, pwd_hash)
-    entry_hash = Kip.source_hash(read(realpath(entry), String))
+    entry_hash = Kip.cache_key(realpath(entry))
     @test !isdir(joinpath(output_dir, entry_hash))
   end
 
@@ -128,10 +128,7 @@ end
     @test mod isa Module
     @test isdefined(mod, :computed_at_load)
     # Should not have produced a .ji file since precompilation is disabled
-    source = read(path, String)
-    hash = Kip.source_hash(source)
-    name = Kip.valid_identifier(replace(Kip.pkgname(path), r"[^\w]" => "_") * "_" * hash[1:3])
-    pkg_id = Base.PkgId(Kip.deterministic_uuid(hash), name)
+    (; pkg_id) = Kip.cache_identity(path)
     cache_dir = Base.compilecache_dir(pkg_id)
     has_ji = isdir(cache_dir) && any(f -> endswith(f, ".ji"), readdir(cache_dir))
     @test !has_ji
@@ -158,7 +155,7 @@ end
     path = realpath(joinpath(fixtures, "no_precompile.jl"))
     delete!(Kip.modules, path)
     # Clear any marker from earlier runs so this exercises the first-load path too.
-    hash = Kip.source_hash(read(path, String))
+    hash = Kip.cache_key(path)
     rm(joinpath(Kip.cache, hash, ".noprecompile"), force=true)
     logger = Test.TestLogger(min_level=Logging.Debug)
     mod = Logging.with_logger(logger) do
@@ -243,10 +240,8 @@ end
       @test Base.invokelatest(mod1.value) == 1
 
       # Grab the .ji path for v1
-      src1 = read(rpath, String)
-      hash1 = Kip.source_hash(src1)
-      name1 = Kip.valid_identifier(replace(Kip.pkgname(rpath), r"[^\w]" => "_") * "_" * hash1[1:3])
-      pkg_id1 = Base.PkgId(Kip.deterministic_uuid(hash1), name1)
+      (; hash, pkg_id) = Kip.cache_identity(rpath)
+      hash1, pkg_id1 = hash, pkg_id
       cache_dir1 = Base.compilecache_dir(pkg_id1)
       @test isdir(cache_dir1)
       @test any(f -> endswith(f, ".ji"), readdir(cache_dir1))
@@ -259,11 +254,9 @@ end
       @test mod2 !== mod1
 
       # The new version should have its own .ji under a different hash
-      src2 = read(rpath, String)
-      hash2 = Kip.source_hash(src2)
+      (; hash, pkg_id) = Kip.cache_identity(rpath)
+      hash2, pkg_id2 = hash, pkg_id
       @test hash1 != hash2
-      name2 = Kip.valid_identifier(replace(Kip.pkgname(rpath), r"[^\w]" => "_") * "_" * hash2[1:3])
-      pkg_id2 = Base.PkgId(Kip.deterministic_uuid(hash2), name2)
       cache_dir2 = Base.compilecache_dir(pkg_id2)
       @test isdir(cache_dir2)
       @test any(f -> endswith(f, ".ji"), readdir(cache_dir2))
@@ -322,10 +315,7 @@ end
 
   # Check if shared deps loaded from cache
   for path in [realpath(joinpath(shared, "middle.jl")), realpath(joinpath(shared, "leaf.jl"))]
-    source = read(path, String)
-    hash = Kip.source_hash(source)
-    name = Kip.valid_identifier(replace(Kip.pkgname(path), r"[^\\w]" => "_") * "_" * hash[1:3])
-    pkg_id = Base.PkgId(Kip.deterministic_uuid(hash), name)
+    (; pkg_id) = Kip.cache_identity(path)
     cached = haskey(Base.loaded_modules, pkg_id)
     println("CACHED \$(Kip.pkgname(path)):\$cached")
   end
@@ -386,9 +376,8 @@ end
   # and neither the filler nor its importer ever got a .ji
   for f in ("seam_filler.jl", "seam_user.jl")
     p = realpath(joinpath(fixtures, f))
-    hash = Kip.source_hash(read(p, String))
-    name = Kip.valid_identifier(replace(Kip.pkgname(p), r"[^\w]" => "_") * "_" * hash[1:3])
-    cdir = Base.compilecache_dir(Base.PkgId(Kip.deterministic_uuid(hash), name))
+    (; pkg_id) = Kip.cache_identity(p)
+    cdir = Base.compilecache_dir(pkg_id)
     @test !isdir(cdir) || !any(endswith(".ji"), readdir(cdir))
   end
 end
@@ -419,13 +408,11 @@ end
     Kip.load_module(top)
   else
     leaf = joinpath(ARGS[3], "leaf.jl")
-    hash = Kip.source_hash(read(leaf, String))
-    name = Kip.valid_identifier(replace(Kip.pkgname(leaf), r"[^\w]" => "_") * "_" * hash[1:3])
-    pkg = Base.PkgId(Kip.deterministic_uuid(hash), name)
-    ji = joinpath(Base.compilecache_dir(pkg), ARGS[4])
+    (; hash, cache_name, pkg_id) = Kip.cache_identity(leaf)
+    ji = joinpath(Base.compilecache_dir(pkg_id), ARGS[4])
     oc = Base.ocachefile_from_cachefile(ji)
-    leafmod = Base._require_from_serialized(pkg, ji, isfile(oc) ? oc : nothing,
-                                            joinpath(Kip.cache, hash, "src", name * ".jl"))
+    leafmod = Base._require_from_serialized(pkg_id, ji, isfile(oc) ? oc : nothing,
+                                            joinpath(Kip.cache, hash, "src", cache_name * ".jl"))
     topmod = Kip.load_module(top)
     println("SAME: ", Base.invokelatest(topmod.make) isa leafmod.Thing)
   end
@@ -441,9 +428,8 @@ end
   # The subprocesses compile into the temporary depot, the first in their DEPOT_PATH.
   function cache_dir(file)
     p = joinpath(src, file)
-    hash = Kip.source_hash(read(p, String))
-    name = Kip.valid_identifier(replace(Kip.pkgname(p), r"[^\w]" => "_") * "_" * hash[1:3])
-    joinpath(tmp, "depot", first(Base.cache_file_entry(Base.PkgId(Kip.deterministic_uuid(hash), name))))
+    (; pkg_id) = Kip.cache_identity(p)
+    joinpath(tmp, "depot", first(Base.cache_file_entry(pkg_id)))
   end
   dirs = [cache_dir("leaf.jl"), cache_dir("top.jl")]
   aside = joinpath(tmp, "aside")
@@ -472,4 +458,82 @@ end
   isempty(err) || println("SUBPROCESS STDERR:\n", err)
   @test occursin("SAME: true", out)
   @test !occursin("Replacing module", err)
+end
+
+@testset "concurrent compilation and multi-worktree cache isolation" begin
+  kip_root = dirname(@__DIR__)
+  julia = joinpath(Sys.BINDIR, Base.julia_exename())
+  tmp = mktempdir()
+  kip_dir = joinpath(tmp, "kip"); mkpath(kip_dir)
+  depot = joinpath(tmp, "depot"); mkpath(depot)
+  sep = Sys.iswindows() ? ";" : ":"
+  env = ["KIP_DIR" => kip_dir,
+         "JULIA_DEPOT_PATH" => join([depot; DEPOT_PATH], sep)]
+
+  for wt in ("wt1", "wt2")
+    d = joinpath(tmp, wt); mkpath(d)
+    write(joinpath(d, "leaf.jl"), "struct Box; x::Int; end\nmake(x) = Box(x)\n")
+    write(joinpath(d, "mid.jl"), "@use \"./leaf.jl\" Box make\nunbox(b::Box) = b.x + 1\nroundtrip(x) = unbox(make(x))\n")
+    write(joinpath(d, "top.jl"), "@use \"./mid.jl\" roundtrip unbox\n@use \"./leaf.jl\" make\ncheck() = (roundtrip(41), unbox(make(41)))\n")
+  end
+
+  worker = joinpath(tmp, "worker.jl")
+  write(worker, raw"""
+  pushfirst!(LOAD_PATH, ARGS[1])
+  using Kip
+  m = Kip.load_module(realpath(ARGS[2]))
+  println("RESULT:", Base.invokelatest(m.check))
+  """)
+
+  function run_concurrent(targets)
+    logs = [tempname() for _ in targets]
+    procs = withenv(env...) do
+      map(eachindex(targets)) do i
+        cmd = `$julia --startup-file=no --project=$kip_root $worker $kip_root $(targets[i])`
+        run(pipeline(ignorestatus(cmd), stdout=logs[i], stderr=logs[i]); wait=false)
+      end
+    end
+    for p in procs; wait(p); end
+    outs = [read(l, String) for l in logs]
+    foreach(l -> rm(l, force=true), logs)
+    [(procs[i].exitcode, outs[i]) for i in eachindex(procs)]
+  end
+
+  try
+    @testset "3 concurrent cold compiles of the same tree succeed without cache errors" begin
+      results = run_concurrent([joinpath(tmp, "wt1", "top.jl") for _ in 1:3])
+      for (rc, out) in results
+        @test rc == 0
+        @test occursin("RESULT:(42, 42)", out)
+        @test !occursin("Invalid checksum", out)
+        @test !occursin("Cache compilation failed", out)
+        @test !occursin("Replacing module", out)
+        @test !occursin("missing from the cache", out)
+      end
+    end
+
+    @testset "two worktrees with identical files get distinct cache wrappers and never overwrite each other" begin
+      wt1_leaf = realpath(joinpath(tmp, "wt1", "leaf.jl"))
+      wt2_leaf = realpath(joinpath(tmp, "wt2", "leaf.jl"))
+      k1 = Kip.cache_key(wt1_leaf)
+      k2 = Kip.cache_key(wt2_leaf)
+      @test k1 != k2
+
+      results = run_concurrent([joinpath(tmp, "wt1", "top.jl"), joinpath(tmp, "wt2", "top.jl")])
+      for (rc, out) in results
+        @test rc == 0
+        @test occursin("RESULT:(42, 42)", out)
+        @test !occursin("Invalid checksum", out)
+        @test !occursin("Cache compilation failed", out)
+        @test !occursin("Replacing module", out)
+      end
+
+      w1 = read(joinpath(kip_dir, "cache", k1, "src", Kip.cache_identity(wt1_leaf).cache_name * ".jl"), String)
+      w2 = read(joinpath(kip_dir, "cache", k2, "src", Kip.cache_identity(wt2_leaf).cache_name * ".jl"), String)
+      @test occursin(wt1_leaf, w1) && !occursin(wt2_leaf, w1)
+      @test occursin(wt2_leaf, w2) && !occursin(wt1_leaf, w2)
+    end
+  finally
+    rm(tmp, recursive=true, force=true)
+  end
 end

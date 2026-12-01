@@ -114,3 +114,36 @@ end
     rm(dir, recursive=true, force=true)
   end
 end
+
+@testset "concurrent snapshot creation is atomic" begin
+  kip_root = dirname(@__DIR__)
+  julia = joinpath(Sys.BINDIR, Base.julia_exename())
+  tmp = mktempdir()
+  src_repo = joinpath(tmp, "repo")
+  repo = repository(src_repo)
+  for i in 1:20
+    write(joinpath(src_repo, "part_$i.jl"), "const v$i = $i\n")
+  end
+  dest = joinpath(tmp, "refs", "snap")
+  script = """
+  pushfirst!(LOAD_PATH, $(repr(kip_root)))
+  using Kip, LibGit2
+  r = LibGit2.GitRepo($(repr(src_repo)))
+  Kip.snapshot(r, $(repr(dest)))
+  println("FILES:", count(f -> endswith(f, ".jl"), readdir($(repr(dest)))))
+  """
+  try
+    procs = [run(pipeline(ignorestatus(`$julia --startup-file=no --project=$kip_root -e $script`), stdout=f, stderr=f); wait=false)
+             for f in (joinpath(tmp, "s1.log"), joinpath(tmp, "s2.log"), joinpath(tmp, "s3.log"))]
+    foreach(wait, procs)
+    for (i, p) in enumerate(procs)
+      out = read(joinpath(tmp, "s$i.log"), String)
+      @test p.exitcode == 0
+      @test occursin("FILES:21", out)
+    end
+    # No leftover .tmp.* directories in parent
+    @test isempty(filter(startswith(".tmp."), readdir(dirname(dest))))
+  finally
+    rm(tmp, recursive=true, force=true)
+  end
+end
