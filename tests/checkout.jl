@@ -46,6 +46,16 @@ end
       @test Kip.checkout(repo, name...) == folder
     end
 
+    # A new repository has no commit to make a snapshot of, so its files are used as they are
+    @testset "a repository with no commits loads from its working tree" begin
+      empty!(Kip.checkouts)
+      dir = mktempdir()
+      LibGit2.init(dir)
+      write(joinpath(dir, "main.jl"), "x = 1\n")
+      repo = LibGit2.GitRepo(dir)
+      @test Kip.checkout(repo, name...) == LibGit2.path(repo)
+    end
+
     # An app that was built ahead of time has the folders from its build. It
     # gives `repos` a new value when it starts, or its `__init__` runs.
     @testset "a package is looked for again when `repos` changes" begin

@@ -225,6 +225,9 @@ function checkout_repo(repo::FrozenRepo, username, reponame, tag)
 end
 
 function checkout_repo(repo::LibGit2.GitRepo, username, reponame, tag)
+  # A new repository has no commit yet, so there's nothing to snapshot, and
+  # `isdirty` would fail to find HEAD
+  LibGit2.isorphan(repo) && return LibGit2.path(repo)
   # Can't do anything with a dirty repo so we have to use it as is
   LibGit2.isdirty(repo) && return LibGit2.path(repo)
   # checkout the specified tag/branch/commit
