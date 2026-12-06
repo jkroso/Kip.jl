@@ -12,6 +12,7 @@ const pkg_id = Base.PkgId(Base.UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f"), "Pk
 const git_id = Base.PkgId(Base.UUID("d7ba0133-e1db-5d97-8f8c-041e4b3a1eb2"), "Git")
 load_pkg() = Base.require(pkg_id)
 git(args...) = Base.invokelatest(Base.require(git_id).git, args...)
+const PKG_LOCK = ReentrantLock()
 "Run `f` with `base` as the active project"
 with_project(f, base) = begin
   old = Base.ACTIVE_PROJECT[]
@@ -381,45 +382,120 @@ function require(path::AbstractString, base::AbstractString)
   end
 end
 
-"Load the Julia package in `repo`. This installs it in the project at `base`, or updates it there, first."
+"Load the Julia package in `repo`. Installs or updates it in `initial_pwd` (falling back to `base`) first."
 function require_package(repo, base::String, pkgname::String, tag)
-  # A frozen build only loads what's already installed, so it doesn't need Pkg
-  activate = repo isa FrozenRepo ? with_project : (f, b) -> Base.invokelatest(load_pkg().activate, f, b)
-  activate(base) do
-    if repo isa FrozenRepo
-      # Compilation mode: skip Git operations, package is already installed
-      is_installed(base, pkgname) || error("$pkgname not installed; can't install in frozen/compilation mode")
-    elseif is_installed(base, pkgname)
-      update_pkg(repo, tag)
+  if repo isa FrozenRepo
+    pkg_id, env_dir = if is_installed(base, pkgname)
+      deps = TOML.parsefile(joinpath(base, "Project.toml"))["deps"]
+      (Base.PkgId(Base.UUID(deps[pkgname]), pkgname), base)
+    elseif !isempty(initial_pwd) && is_installed(initial_pwd, pkgname)
+      deps = TOML.parsefile(joinpath(initial_pwd, "Project.toml"))["deps"]
+      (Base.PkgId(Base.UUID(deps[pkgname]), pkgname), initial_pwd)
     else
-      add_pkg(repo, tag)
+      (Base.identify_package(pkgname), nothing)
     end
-    deps = TOML.parsefile(joinpath(base, "Project.toml"))["deps"]
-    uuid = Base.UUID(deps[pkgname])
-    Base.require(Base.PkgId(uuid, pkgname))
+    pkg_id === nothing && error("$pkgname not installed; can't install in frozen/compilation mode")
+    if env_dir !== nothing && isnothing(Base.locate_package(pkg_id))
+      lock(PKG_LOCK) do
+        env_dir in LOAD_PATH || pushfirst!(LOAD_PATH, env_dir)
+      end
+    end
+    return Base.require(pkg_id)
   end
+  target = isempty(initial_pwd) ? base : initial_pwd
+  pkg_id = lock(PKG_LOCK) do
+    with_project(target) do
+      if is_installed(target, pkgname)
+        update_pkg(repo, tag)
+      else
+        add_pkg(repo, tag)
+      end
+      deps = TOML.parsefile(joinpath(target, "Project.toml"))["deps"]
+      uuid = Base.UUID(deps[pkgname])
+      target in LOAD_PATH || pushfirst!(LOAD_PATH, target)
+      Base.PkgId(uuid, pkgname)
+    end
+  end
+  Base.require(pkg_id)
 end
 
 function is_installed(base, pkgname)
   file = joinpath(base, "Project.toml")
-  isfile(file) && haskey(TOML.parsefile(file)["deps"], pkgname)
+  isfile(file) && haskey(get(TOML.parsefile(file), "deps", empty_deps), pkgname)
+end
+
+function default_branch(repo)
+  repo isa LibGit2.GitRepo || return nothing
+  try
+    LibGit2.isattached(repo) || return nothing
+    head = LibGit2.head(repo)
+    try
+      LibGit2.shortname(head)
+    finally
+      close(head)
+    end
+  catch e
+    e isa LibGit2.GitError && return nothing
+    rethrow()
+  end
 end
 
 function add_pkg(repo, tag)
-  remote = LibGit2.get(LibGit2.GitRemote, repo, LibGit2.remotes(repo)[1])
-  url = String(split(string(remote), ' ')[end])
+  remotes = LibGit2.remotes(repo)
+  url = if isempty(remotes)
+    LibGit2.path(repo)
+  else
+    remote = LibGit2.get(LibGit2.GitRemote, repo, remotes[1])
+    try
+      LibGit2.url(remote)
+    finally
+      close(remote)
+    end
+  end
+  rev = isnothing(tag) ? default_branch(repo) : tag
   P = load_pkg()
-  Base.invokelatest(P.add, Base.invokelatest(P.PackageSpec; url=url, rev=isnothing(tag) ? "master" : tag))
+  spec = rev === nothing ?
+    Base.invokelatest(P.PackageSpec; url=url) :
+    Base.invokelatest(P.PackageSpec; url=url, rev=rev)
+  buf = IOBuffer()
+  try
+    Base.invokelatest(P.add, spec; io=buf)
+  catch err
+    detail = strip(String(take!(buf)))
+    isempty(detail) && rethrow()
+    error(sprint(showerror, err), "\n", last(split(detail, '\n')))
+  end
 end
 
 function update_pkg(repo, tag)
   LibGit2.isdirty(repo) && return
-  tag_str = isnothing(tag) ? "master" : tag
+  tag_str = isnothing(tag) ? default_branch(repo) : tag
+  isnothing(tag_str) && return
   cd(LibGit2.path(repo)) do
     LibGit2.fetch(repo)
     changes = parse(Int, read(git(["rev-list", "HEAD...$tag_str", "--count"]), String))
     changes > 0 && run(git(["checkout", tag_str]))
   end
+end
+
+function install_pkg!(pkg::AbstractString)
+  lock(PKG_LOCK) do
+    isnothing(Base.identify_package(String(pkg))) || return nothing
+    old = Base.ACTIVE_PROJECT[]
+    buf = IOBuffer()
+    try
+      Base.ACTIVE_PROJECT[] = initial_pwd
+      P = load_pkg()
+      Base.invokelatest(P.add, String(pkg); io=buf)
+    catch err
+      detail = strip(String(take!(buf)))
+      isempty(detail) && rethrow()
+      error(sprint(showerror, err), "\n", last(split(detail, '\n')))
+    finally
+      Base.ACTIVE_PROJECT[] = old
+    end
+  end
+  nothing
 end
 
 "Where `user/repo` lives on this Mac: in `repos` first, then in `fallback_repos`, or `nothing` if absent."
@@ -450,12 +526,21 @@ function getrepo(user, repo)
 end
 
 function is_pkg3_pkg(dir::String)
-  any(("JuliaProject.toml", "Project.toml", "REQUIRE")) do file
+  isfile(joinpath(dir, "REQUIRE")) && return true
+  for file in ("JuliaProject.toml", "Project.toml")
     path = joinpath(dir, file)
-    isfile(path) || return false
-    file == "REQUIRE" && return true
-    haskey(TOML.parsefile(path), "name")
+    isfile(path) || continue
+    parsed = try
+      TOML.parsefile(path)
+    catch e
+      e isa TOML.ParserError && return true
+      rethrow()
+    end
+    parsed isa AbstractDict && haskey(parsed, "name") || return false
+    endswith(basename(rstrip(dir, ('/', '\\'))), ".lad") && isfile(joinpath(dir, "main.jl")) && return false
+    return true
   end
+  false
 end
 
 "Eval a module and return the value of it's last expression"
@@ -894,24 +979,42 @@ function ensure_pkg_deps_loaded!(path::String)
   # A package that the active project has, like the one that --project names, loads from there. Any other loads with
   # initial_pwd as the project context, and is installed there first (that's where @use PkgName installs packages).
   for pkg in pkgs
-    load_pkg_dep!(pkg, install=false) || with_project(() -> load_pkg_dep!(pkg, install=true), initial_pwd)
+    load_pkg_dep!(pkg, install=false) || load_pkg_dep!(pkg, install=true)
   end
 end
 
 """
 Load the Julia package `pkg`, which a file @uses, from the environments of
-LOAD_PATH. With `install`, one that none of them has is added to the active
-project first. False when it wasn't loaded because it isn't there.
+LOAD_PATH. With `install`, one that none of them has is added to `initial_pwd`
+first under `PKG_LOCK`. False when it wasn't loaded because it isn't there.
 """
 function load_pkg_dep!(pkg::String; install::Bool)
+  if install
+    pkg_id = lock(PKG_LOCK) do
+      with_project(initial_pwd) do
+        uuid_str = find_pkg_uuid(pkg)
+        isnothing(uuid_str) && return nothing
+        id = Base.PkgId(Base.UUID(uuid_str), pkg)
+        haskey(Base.loaded_modules, id) && return id
+        if isnothing(Base.locate_package(id))
+          buf = IOBuffer()
+          try Base.invokelatest(load_pkg().add, pkg; io=buf) catch; end
+        end
+        initial_pwd in LOAD_PATH || pushfirst!(LOAD_PATH, initial_pwd)
+        id
+      end
+    end
+    isnothing(pkg_id) && return false
+    haskey(Base.loaded_modules, pkg_id) && return true
+    # Load into parent so compilecache passes it as concrete_deps
+    try apart(Base.require, pkg_id) catch; end
+    return true
+  end
   uuid_str = find_pkg_uuid(pkg)
   isnothing(uuid_str) && return false
   pkg_id = Base.PkgId(Base.UUID(uuid_str), pkg)
   haskey(Base.loaded_modules, pkg_id) && return true
-  if isnothing(Base.locate_package(pkg_id))
-    install || return false
-    try Base.invokelatest(load_pkg().add, pkg) catch; end
-  end
+  isnothing(Base.locate_package(pkg_id)) && return false
   # Load into parent so compilecache passes it as concrete_deps
   try apart(Base.require, pkg_id) catch; end
   true
@@ -1686,14 +1789,7 @@ macro use(first, rest...)
         pushfirst!(LOAD_PATH, Kip.initial_pwd)
       end
       if !Base.generating_output() && isnothing(Base.identify_package($(string(pkg))))
-        let old = Base.ACTIVE_PROJECT[]
-          try
-            Base.ACTIVE_PROJECT[] = Kip.initial_pwd
-            Base.invokelatest(Kip.load_pkg().add, $(string(pkg)))
-          finally
-            Base.ACTIVE_PROJECT[] = old
-          end
-        end
+        Kip.install_pkg!($(string(pkg)))
       end
       $(import_expr)
     end
