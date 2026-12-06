@@ -1,4 +1,4 @@
-using Test, LibGit2, Pkg
+using Test, LibGit2
 pushfirst!(LOAD_PATH, joinpath(@__DIR__, ".."))
 using Kip
 
@@ -48,6 +48,17 @@ end
         JSON3 = "1"
         """)
       @test !Kip.is_pkg3_pkg(env_dir)
+
+      # Empty or non-string name -> false
+      empty_name_dir = joinpath(tmp, "empty_name")
+      mkpath(empty_name_dir)
+      write(joinpath(empty_name_dir, "Project.toml"), "name = \"\"\n")
+      @test !Kip.is_pkg3_pkg(empty_name_dir)
+
+      nonstr_name_dir = joinpath(tmp, "nonstr_name")
+      mkpath(nonstr_name_dir)
+      write(joinpath(nonstr_name_dir, "Project.toml"), "name = 123\n")
+      @test !Kip.is_pkg3_pkg(nonstr_name_dir)
 
       # Real Pkg3 package (Project.toml with name) -> true
       pkg_dir = joinpath(tmp, "Foo.jl")
@@ -128,12 +139,14 @@ end
     end
   end
 
-  @testset "@use macro expands to Kip.install_pkg!" begin
+  @testset "@use macro expands to ensure_load_path! and install_pkg!" begin
     ex = macroexpand(Main, :(@use UninstalledDemoPkg))
     s = string(ex)
+    @test occursin("ensure_load_path!", s)
     @test occursin("install_pkg!", s)
     @test occursin("UninstalledDemoPkg", s)
     @test !occursin("ACTIVE_PROJECT", s)
+    @test !occursin("pushfirst!", s)
     # Already-identifiable package is a no-op
     @test Kip.install_pkg!("Dates") === nothing
   end
@@ -144,7 +157,6 @@ end
     old_active = Base.ACTIVE_PROJECT[]
     old_load_path = copy(LOAD_PATH)
     old_depot_path = copy(DEPOT_PATH)
-    old_offline = Pkg.OFFLINE_MODE[]
     try
       pkg_uuid = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
       origin_dir = joinpath(tmp, "origin", "TinyMainPkg.jl")
@@ -191,10 +203,22 @@ end
       # Active project was restored
       @test Base.ACTIVE_PROJECT[] == old_active
 
-      # FrozenRepo finds already-installed package via initial_pwd
+      # Second require_package on a no-remote local repo exercises update_pkg without crashing
+      r_noremote = LibGit2.GitRepo(origin_dir)
+      mod_noremote = try
+        Kip.require_package(r_noremote, base_dir, "TinyMainPkg", nothing)
+      finally
+        close(r_noremote)
+      end
+      @test mod_noremote === mod
+
+      # FrozenRepo finds already-installed package via initial_pwd and restores LOAD_PATH
+      filter!(!=(user_env), LOAD_PATH)
+      @test !(user_env in LOAD_PATH)
       frozen = Kip.FrozenRepo(clone_dir)
       mod2 = Kip.require_package(frozen, base_dir, "TinyMainPkg", nothing)
       @test mod2 === mod
+      @test user_env in LOAD_PATH
 
       # FrozenRepo finds already-identifiable package on LOAD_PATH even if absent from base and initial_pwd
       empty_env = joinpath(tmp, "empty_env")
@@ -205,7 +229,6 @@ end
       # FrozenRepo errors clearly when package is missing
       @test_throws ErrorException Kip.require_package(frozen, base_dir, "DefinitelyMissingPkg", nothing)
     finally
-      Pkg.offline(old_offline)
       Core.eval(Kip, :(initial_pwd = $old_initial_pwd))
       Base.ACTIVE_PROJECT[] = old_active
       empty!(LOAD_PATH); append!(LOAD_PATH, old_load_path)

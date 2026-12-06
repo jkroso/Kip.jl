@@ -347,9 +347,11 @@ function locate(path::AbstractString, base::AbstractString, packages::Set{String
   pkgname = splitext(reponame)[1]
   repo = getrepo(username, reponame)
   if is_pkg3_pkg(LibGit2.path(repo))
-    # Kip installs these into the project of the folder that @uses them
-    is_installed(base, pkgname) || error("Kip.bundle: $pkgname isn't installed in $base. Run the script with Kip once to install it.")
-    uuid = TOML.parsefile(joinpath(base, "Project.toml"))["deps"][pkgname]
+    # Kip installs these into initial_pwd (or base for legacy projects)
+    uuid = something(installed_uuid(base, pkgname),
+                     isempty(initial_pwd) ? nothing : installed_uuid(initial_pwd, pkgname),
+                     Some(nothing))
+    uuid === nothing && error("Kip.bundle: $pkgname isn't installed in $base or $initial_pwd. Run the script with Kip once to install it.")
     return Base.PkgId(Base.UUID(uuid), pkgname)
   end
   package = checkout_repo(repo, username, reponame, tag)
