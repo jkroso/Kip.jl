@@ -885,30 +885,33 @@ function ensure_pkg_deps_loaded!(path::String)
   for (dep_path, _) in find_use_deps(source, base)
     try ensure_pkg_deps_loaded!(dep_path) catch; end
   end
-  # Load Julia package deps using initial_pwd as the project context
-  # (that's where @use PkgName installs packages)
   pkgs = filter(find_use_packages(source)) do pkg
     pkg ∉ ("Kip", "Base", "Core", "Main", "InteractiveUtils") && pkg ∉ stdlib
   end
-  isempty(pkgs) && return
-  old = Base.ACTIVE_PROJECT[]
-  Base.ACTIVE_PROJECT[] = initial_pwd
-  try
-    for pkg in pkgs
-      uuid_str = find_pkg_uuid(pkg)
-      isnothing(uuid_str) && continue
-      pkg_id = Base.PkgId(Base.UUID(uuid_str), pkg)
-      haskey(Base.loaded_modules, pkg_id) && continue
-      # Install if needed
-      if isnothing(Base.locate_package(pkg_id))
-        try Base.invokelatest(load_pkg().add, pkg) catch; end
-      end
-      # Load into parent so compilecache passes it as concrete_deps
-      try apart(Base.require, pkg_id) catch; end
-    end
-  finally
-    Base.ACTIVE_PROJECT[] = old
+  # A package that the active project has, like the one that --project names, loads from there. Any other loads with
+  # initial_pwd as the project context, and is installed there first (that's where @use PkgName installs packages).
+  for pkg in pkgs
+    load_pkg_dep!(pkg, install=false) || with_project(() -> load_pkg_dep!(pkg, install=true), initial_pwd)
   end
+end
+
+"""
+Load the Julia package `pkg`, which a file @uses, from the environments of
+LOAD_PATH. With `install`, one that none of them has is added to the active
+project first. False when it wasn't loaded because it isn't there.
+"""
+function load_pkg_dep!(pkg::String; install::Bool)
+  uuid_str = find_pkg_uuid(pkg)
+  isnothing(uuid_str) && return false
+  pkg_id = Base.PkgId(Base.UUID(uuid_str), pkg)
+  haskey(Base.loaded_modules, pkg_id) && return true
+  if isnothing(Base.locate_package(pkg_id))
+    install || return false
+    try Base.invokelatest(load_pkg().add, pkg) catch; end
+  end
+  # Load into parent so compilecache passes it as concrete_deps
+  try apart(Base.require, pkg_id) catch; end
+  true
 end
 
 const _registry_cache = Ref{Union{Nothing, Dict{String,String}}}(nothing)
