@@ -56,6 +56,21 @@ end
       @test Kip.checkout(repo, name...) == LibGit2.path(repo)
     end
 
+    # Hot reload watches the files that a program loaded, and never a snapshot's.
+    # So with KIP_WORKTREE a repository with nothing to commit loads from its
+    # working tree too, and a save there reaches the program.
+    @testset "with KIP_WORKTREE a clean repository loads from its working tree" begin
+      empty!(Kip.checkouts)
+      dir = mktempdir()
+      repo = repository(dir)
+      withenv("KIP_WORKTREE" => "1") do
+        @test Kip.checkout(repo, name...) == LibGit2.path(repo)
+        # Asking for the commit that's checked out is the same
+        @test Kip.checkout_repo(repo, name[1:2]..., Kip.head_name(repo)) == LibGit2.path(repo)
+      end
+      @test startswith(Kip.checkout_repo(repo, name...), Kip.refs)
+    end
+
     # An app that was built ahead of time has the folders from its build. It
     # gives `repos` a new value when it starts, or its `__init__` runs.
     @testset "a package is looked for again when `repos` changes" begin

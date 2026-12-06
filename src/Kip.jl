@@ -230,6 +230,9 @@ function checkout_repo(repo::LibGit2.GitRepo, username, reponame, tag)
   LibGit2.isorphan(repo) && return LibGit2.path(repo)
   # Can't do anything with a dirty repo so we have to use it as is
   LibGit2.isdirty(repo) && return LibGit2.path(repo)
+  # Hot reload sets KIP_WORKTREE: it watches the files a program loaded, and a
+  # save in a snapshot's copy of a repository would never reach the program
+  haskey(ENV, "KIP_WORKTREE") && (isnothing(tag) || head_name(repo) == tag) && return LibGit2.path(repo)
   # checkout the specified tag/branch/commit
   if isnothing(tag) || head_name(repo) == tag
     nothing # already in the right place
