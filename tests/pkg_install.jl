@@ -139,7 +139,7 @@ end
     end
   end
 
-  @testset "@use macro expands to ensure_load_path! and install_pkg!" begin
+  @testset "@use macro expands to ensure_load_path! and install_pkg! inside !generating_output()" begin
     ex = macroexpand(Main, :(@use UninstalledDemoPkg))
     s = string(ex)
     @test occursin("ensure_load_path!", s)
@@ -147,6 +147,14 @@ end
     @test occursin("UninstalledDemoPkg", s)
     @test !occursin("ACTIVE_PROJECT", s)
     @test !occursin("pushfirst!", s)
+    # ensure_load_path! and install_pkg! must both be guarded by !Base.generating_output()
+    stmts = filter(x -> !(x isa LineNumberNode), ex.args)
+    @test length(stmts) == 2
+    @test Meta.isexpr(stmts[1], :if)
+    @test occursin("generating_output", string(stmts[1].args[1]))
+    @test occursin("ensure_load_path!", string(stmts[1].args[2]))
+    @test occursin("install_pkg!", string(stmts[1].args[2]))
+    @test Meta.isexpr(stmts[2], :import)
     # Already-identifiable package is a no-op
     @test Kip.install_pkg!("Dates") === nothing
   end
@@ -211,6 +219,48 @@ end
         close(r_noremote)
       end
       @test mod_noremote === mod
+
+      # update_pkg with G === nothing returns cleanly without error
+      r_clone = LibGit2.GitRepo(clone_dir)
+      try
+        @test Kip.update_pkg(r_clone, nothing, nothing) === nothing
+      finally
+        close(r_clone)
+      end
+
+      # require_package succeeds on both install and already-installed paths when Git is not on LOAD_PATH
+      nogit_uuid = "b2c3d4e5-f6a7-4890-bcde-f01234567890"
+      nogit_origin = joinpath(tmp, "origin", "TinyNoGitPkg.jl")
+      r_nogit_origin = init_repo_on_branch(nogit_origin, "main"; files=Dict(
+        "Project.toml" => """
+          name = "TinyNoGitPkg"
+          uuid = "$nogit_uuid"
+          version = "0.1.0"
+          """,
+        "src/TinyNoGitPkg.jl" => """
+          module TinyNoGitPkg
+          const val = 99
+          end
+          """,
+      ))
+      close(r_nogit_origin)
+      nogit_clone = joinpath(tmp, "clone", "TinyNoGitPkg.jl")
+      r_nogit = LibGit2.clone(nogit_origin, nogit_clone)
+      saved_lp = copy(LOAD_PATH)
+      try
+        empty!(LOAD_PATH)
+        push!(LOAD_PATH, user_env, "@stdlib")
+        @test Base.locate_package(Kip.git_id) === nothing
+        mod_ng1 = Kip.require_package(r_nogit, base_dir, "TinyNoGitPkg", nothing)
+        @test mod_ng1 isa Module
+        @test mod_ng1.val == 99
+        # Second call hits the is_installed -> update_pkg(..., nothing) path without Git
+        mod_ng2 = Kip.require_package(r_nogit, base_dir, "TinyNoGitPkg", nothing)
+        @test mod_ng2 === mod_ng1
+      finally
+        close(r_nogit)
+        empty!(LOAD_PATH); append!(LOAD_PATH, saved_lp)
+      end
 
       # FrozenRepo finds already-installed package via initial_pwd and restores LOAD_PATH
       filter!(!=(user_env), LOAD_PATH)

@@ -406,9 +406,9 @@ function require_package(repo, base::String, pkgname::String, tag)
     return Base.require(pkg_id)
   end
   target = isempty(initial_pwd) ? base : initial_pwd
-  # Load Pkg and Git before acquiring PKG_LOCK to avoid AB-BA deadlock with Base.require_lock
+  # Load Pkg and (when available) Git before acquiring PKG_LOCK to avoid AB-BA deadlock with Base.require_lock
   P = load_pkg()
-  G = Base.require(git_id)
+  G = Base.locate_package(git_id) !== nothing ? Base.require(git_id) : nothing
   pkg_id = lock(PKG_LOCK) do
     with_project(target) do
       if is_installed(target, pkgname)
@@ -485,7 +485,8 @@ function add_pkg(repo, tag, P=load_pkg())
   end
 end
 
-function update_pkg(repo, tag, G=Base.require(git_id))
+function update_pkg(repo, tag, G=nothing)
+  G === nothing && return
   LibGit2.isorphan(repo) && return
   LibGit2.isdirty(repo) && return
   isempty(LibGit2.remotes(repo)) && return
@@ -1815,9 +1816,11 @@ macro use(first, rest...)
     end
     import_expr = Meta.parse(str)
     return quote
-      Kip.ensure_load_path!(Kip.initial_pwd)
-      if !Base.generating_output() && isnothing(Base.identify_package($(string(pkg))))
-        Kip.install_pkg!($(string(pkg)))
+      if !Base.generating_output()
+        Kip.ensure_load_path!(Kip.initial_pwd)
+        if isnothing(Base.identify_package($(string(pkg))))
+          Kip.install_pkg!($(string(pkg)))
+        end
       end
       $(import_expr)
     end
